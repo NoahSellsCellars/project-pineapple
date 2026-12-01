@@ -1,19 +1,20 @@
 
 """
-AgriFlight - Supervised Tello Flight Test
+AgriFlight - Supervised First Flight Test
 
-- Sends one takeoff command.
-- Does not interpret a command timeout as proof of failure.
-- Monitors telemetry for actual ascent.
-- Hovers briefly after ascent is confirmed.
-- Sends one landing command.
-- Never automatically retries flight commands.
+Purpose:
+    Verify physical DJI Tello takeoff, stationary hover, and landing.
+    Publish live physical telemetry to the Java dashboard.
+
+No horizontal movement is commanded.
+Flight commands are never automatically retried.
 """
 
 import time
 
 from drone.connection import DroneConnection
 from drone.telemetry import DroneTelemetry
+from drone import api_client
 
 
 MINIMUM_BATTERY = 50
@@ -23,27 +24,65 @@ HOVER_SECONDS = 3
 LANDING_TIMEOUT = 15
 
 
+def publish_telemetry(data):
+    """Send real Tello telemetry to the Java dashboard."""
+    payload = {
+        "bat": data.get("bat"),
+        "h": data.get("h"),
+        "yaw": data.get("yaw"),
+        "pitch": data.get("pitch"),
+        "roll": data.get("roll"),
+        "temph": data.get("temph"),
+        "vgx": data.get("vgx"),
+        "vgy": data.get("vgy"),
+        "vgz": data.get("vgz"),
+    }
+
+    payload = {
+        key: value
+        for key, value in payload.items()
+        if value is not None
+    }
+
+    try:
+        response = api_client.report_physical_telemetry(payload)
+
+        if response is None:
+            print("WARNING: Java dashboard telemetry update failed.")
+
+    except Exception as error:
+        print(f"WARNING: Telemetry publishing error: {error}")
+
+
 def read_height(telemetry):
-    """Read one fresh telemetry packet containing height."""
+    """Return a valid live Tello telemetry packet."""
     data = telemetry.receive_telemetry()
 
-    if data is None or "h" not in data:
+    if not data or "h" not in data or "bat" not in data:
         return None
 
-    return float(data["h"])
+    return data
 
 
 def wait_for_ascent(telemetry):
-    """Wait for telemetry to confirm the drone has climbed."""
+    """Wait until live telemetry confirms the drone has lifted off."""
     deadline = time.monotonic() + ASCENT_TIMEOUT
 
     while time.monotonic() < deadline:
-        height = read_height(telemetry)
+        data = read_height(telemetry)
 
-        if height is None:
+        if data is None:
             continue
 
-        print(f"Current height: {height:.1f} cm")
+        publish_telemetry(data)
+
+        height = float(data["h"])
+
+        print(
+            f"Ascending | Battery: {data['bat']}% | "
+            f"Altitude: {height} cm | "
+            f"Yaw: {data.get('yaw', 'N/A')}"
+        )
 
         if height >= ASCENT_HEIGHT_CM:
             return True
@@ -51,18 +90,46 @@ def wait_for_ascent(telemetry):
     return False
 
 
+def hover(telemetry, duration):
+    """Monitor and publish live telemetry during stationary hover."""
+    deadline = time.monotonic() + duration
+
+    print("\nHovering. No horizontal movement will be commanded.")
+
+    while time.monotonic() < deadline:
+        data = read_height(telemetry)
+
+        if data is None:
+            continue
+
+        publish_telemetry(data)
+
+        print(
+            f"Hover | Battery: {data['bat']}% | "
+            f"Altitude: {data['h']} cm | "
+            f"Yaw: {data.get('yaw', 'N/A')}"
+        )
+
+
 def wait_for_landing(telemetry):
-    """Look for two consecutive low-height telemetry readings."""
+    """Require two consecutive grounded telemetry readings."""
     deadline = time.monotonic() + LANDING_TIMEOUT
     grounded_samples = 0
 
     while time.monotonic() < deadline:
-        height = read_height(telemetry)
+        data = read_height(telemetry)
 
-        if height is None:
+        if data is None:
             continue
 
-        print(f"Current height: {height:.1f} cm")
+        publish_telemetry(data)
+
+        height = float(data["h"])
+
+        print(
+            f"Landing | Battery: {data['bat']}% | "
+            f"Altitude: {height} cm"
+        )
 
         if height <= 10:
             grounded_samples += 1
@@ -75,70 +142,77 @@ def wait_for_landing(telemetry):
     return False
 
 
-def hover_briefly(telemetry):
-    """Keep monitoring telemetry during a short stationary hover."""
-    deadline = time.monotonic() + HOVER_SECONDS
-
-    while time.monotonic() < deadline:
-        height = read_height(telemetry)
-
-        if height is not None:
-            print(f"Hovering at {height:.1f} cm")
-
-
 def main():
     connection = None
     telemetry = None
-    landing_confirmed = False
 
     try:
-        print("\n=== AGRIFLIGHT SUPERVISED FLIGHT TEST ===")
-        print("Keep the drone in sight throughout the test.")
-        print("Be ready to use the physical controls.")
+        print("\n=== AGRIFLIGHT FIRST FLIGHT TEST ===")
+        print("Aircraft: Physical DJI Tello")
+        print("Flight: Takeoff, stationary hover, landing")
+        print("Horizontal movement: NONE")
+        print("\nKeep the drone in sight.")
+        print("Use a clear, level indoor flight area.")
+        print("Keep people and pets away from the propellers.")
 
         telemetry = DroneTelemetry(timeout=1)
-        connection = DroneConnection(timeout=2)
+        connection = DroneConnection(timeout=5)
 
         print("\nInitializing Tello SDK...")
 
         if not connection.connect():
-            raise RuntimeError("SDK initialization failed.")
+            raise RuntimeError("Tello SDK initialization failed.")
+
+        print("Tello SDK initialized.")
+
+        print("\nChecking battery...")
 
         battery_response = connection.send_command("battery?")
 
         if not battery_response or not battery_response.isdigit():
-            raise RuntimeError("Battery query failed.")
+            raise RuntimeError("Could not verify battery level.")
 
         battery = int(battery_response)
         print(f"Battery: {battery}%")
 
         if battery < MINIMUM_BATTERY:
-            raise RuntimeError("Battery below minimum threshold.")
+            raise RuntimeError(
+                f"Battery is below the {MINIMUM_BATTERY}% minimum."
+            )
 
         print("\nChecking grounded telemetry...")
 
         grounded = False
 
-        for _ in range(8):
-            data = telemetry.receive_telemetry()
+        for _ in range(12):
+            data = read_height(telemetry)
 
-            if data and "h" in data and "bat" in data:
-                height = float(data["h"])
-                print(f"Height: {height:.1f} cm")
+            if data is None:
+                continue
 
-                if height <= 10:
-                    grounded = True
-                    break
+            publish_telemetry(data)
+
+            height = float(data["h"])
+
+            print(
+                f"Battery: {data['bat']}% | "
+                f"Altitude: {height} cm | "
+                f"Yaw: {data.get('yaw', 'N/A')}"
+            )
+
+            if height <= 10:
+                grounded = True
+                break
 
         if not grounded:
             raise RuntimeError(
-                "Could not verify that the drone is grounded."
+                "Could not confirm the drone is grounded."
             )
 
         print("\nPreflight checks passed.")
 
         confirmation = input(
-            'Type TAKEOFF to authorize one takeoff command: '
+            "\nType TAKEOFF to authorize the first flight: "
         ).strip()
 
         if confirmation != "TAKEOFF":
@@ -147,9 +221,8 @@ def main():
 
         telemetry.discard_pending()
 
-        print("\nSending exactly one takeoff command...")
+        print("\nSending one takeoff command...")
 
-        # A timeout does NOT prove the command was not executed.
         response = connection.send_command("takeoff")
 
         print("Takeoff acknowledgment:", repr(response))
@@ -157,74 +230,85 @@ def main():
         if response is None:
             print(
                 "No acknowledgment received. "
-                "Continuing to monitor telemetry; NOT retrying."
+                "Do not resend the takeoff command."
             )
 
-        print("\nMonitoring for actual ascent...")
+        print("\nWaiting for live telemetry to confirm ascent...")
 
         airborne = wait_for_ascent(telemetry)
 
-        if airborne:
-            print("\nAscent confirmed by telemetry.")
-            print("Beginning short stationary hover.")
-
-            hover_briefly(telemetry)
-
-            print("\nSending one landing command...")
-            land_response = connection.send_command("land")
-            print("Landing acknowledgment:", repr(land_response))
-
-            print("\nMonitoring descent...")
-            landing_confirmed = wait_for_landing(telemetry)
-
-        else:
-            print("\nTelemetry did not confirm ascent.")
-            print("Look at the aircraft before choosing an action.")
+        if not airborne:
+            print("\nWARNING: Ascent was not confirmed by telemetry.")
+            print("Check the aircraft visually.")
 
             decision = input(
-                "If it is STILL AIRBORNE, type LAND. "
-                "If it has landed, type LANDED: "
-            ).strip().upper()
+                "If the drone is airborne, type LAND to send one "
+                "landing command. If it is already grounded, type "
+                "GROUNDED: "
+            ).strip()
 
             if decision == "LAND":
-                print("\nSending one landing command...")
+                telemetry.discard_pending()
                 land_response = connection.send_command("land")
                 print("Landing acknowledgment:", repr(land_response))
 
-                print("\nMonitoring descent...")
-                landing_confirmed = wait_for_landing(telemetry)
+                if wait_for_landing(telemetry):
+                    print("\nLANDING CONFIRMED.")
+                else:
+                    print("\nWARNING: Landing is not confirmed.")
 
-            elif decision == "LANDED":
-                landing_confirmed = True
+            elif decision == "GROUNDED":
+                print("Operator reports that the drone is grounded.")
 
             else:
-                print("Unrecognized response. Check the aircraft.")
+                print("No command sent. Check the aircraft immediately.")
 
-        if landing_confirmed:
-            print("\nLanding confirmed by telemetry or visual check.")
+            return
+
+        print("\nTAKEOFF CONFIRMED.")
+
+        hover(telemetry, HOVER_SECONDS)
+
+        print("\nSending one landing command...")
+
+        telemetry.discard_pending()
+
+        land_response = connection.send_command("land")
+
+        print("Landing acknowledgment:", repr(land_response))
+
+        if land_response is None:
+            print(
+                "No landing acknowledgment. "
+                "Do not automatically resend the command."
+            )
+
+        print("\nVerifying landing with live telemetry...")
+
+        if wait_for_landing(telemetry):
+            print("\nLANDING CONFIRMED.")
+            print("First flight test completed successfully.")
         else:
-            print("\nWARNING: Landing has NOT been confirmed.")
+            print("\nWARNING: Landing was not confirmed.")
             print("Keep the aircraft in sight.")
-            print("Use the physical controls if it is still airborne.")
-            print("Do not start another test.")
+            print("Check its physical state immediately.")
 
     except KeyboardInterrupt:
         print("\nTest interrupted.")
         print("Check the aircraft immediately.")
-        print("Use the physical controls if it is airborne.")
 
     except Exception as error:
-        print("\nTEST ERROR:", error)
+        print("\nFIRST FLIGHT TEST ERROR:", error)
         print("Check the aircraft's physical state.")
 
     finally:
-        if connection:
+        if connection is not None:
             connection.close()
 
-        if telemetry:
+        if telemetry is not None:
             telemetry.close()
 
-        print("\nTest finished.")
+        print("\nFirst flight test finished.")
 
 
 if __name__ == "__main__":

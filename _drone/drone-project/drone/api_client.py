@@ -2,108 +2,98 @@
 """
 AgriFlight Java API client.
 
-Python is the sole authority for drone movement and flight state.
-
-This module:
-    - Retrieves farm data from Java.
-    - Retrieves dashboard/home information.
-    - Reports Python-controlled drone position.
-    - Reports flight status.
-
-It does NOT start or control Java flight simulations.
+Python owns drone control.
+Java owns the farm model and dashboard.
+This module sends telemetry and inspection results to Java.
 """
 
 import json
-import math
-from urllib.request import Request, urlopen
-from urllib.error import HTTPError, URLError
+import urllib.error
+import urllib.request
 
 
 API = "http://127.0.0.1:8080/api"
-REQUEST_TIMEOUT = 5
+TIMEOUT = 5
 
 
-def call(method, path, body=None):
-    """
-    Send one HTTP request to the Java farm API.
+def call(method, path, data=None):
+    url = API + path
 
-    Returns:
-        Parsed JSON response, or None if the request fails.
-    """
+    headers = {
+        "Content-Type": "application/json",
+    }
 
-    data = None
+    body = None
+    if data is not None:
+        body = json.dumps(data).encode("utf-8")
 
-    if body is not None:
-        data = json.dumps(body).encode("utf-8")
-
-    request = Request(
-        API + path,
-        data=data,
+    request = urllib.request.Request(
+        url,
+        data=body,
+        headers=headers,
         method=method,
-        headers={
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        },
     )
 
     try:
-        with urlopen(request, timeout=REQUEST_TIMEOUT) as response:
-            result = response.read()
+        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+            response_body = response.read()
 
-            if not result:
+            if not response_body:
                 return {}
 
-            return json.loads(result.decode("utf-8"))
+            return json.loads(response_body.decode("utf-8"))
 
-    except HTTPError as error:
-        details = error.read().decode("utf-8", errors="replace")
-        print(f"Java API error ({error.code}): {details}")
+    except urllib.error.HTTPError as error:
+        message = error.read().decode("utf-8", errors="replace")
+        print(f"Java API HTTP error ({error.code}): {message}")
+        return None
 
-    except URLError as error:
-        print("Could not connect to AgriFlight Java API:", error)
-
-    except TimeoutError:
-        print("AgriFlight Java API request timed out.")
-
-    except json.JSONDecodeError as error:
-        print("Invalid JSON received from Java API:", error)
-
-    except OSError as error:
-        print("Java API communication error:", error)
-
-    return None
+    except (
+        urllib.error.URLError,
+        TimeoutError,
+        OSError,
+        json.JSONDecodeError,
+    ) as error:
+        print(f"Java API connection error: {error}")
+        return None
 
 
 def get_farm():
-    """Retrieve the latest farm hierarchy from Java."""
     return call("GET", "/farm")
 
 
 def get_drone():
-    """Retrieve the current dashboard drone information."""
     return call("GET", "/drone")
+
+def report_physical_telemetry(telemetry):
+    if not isinstance(telemetry, dict):
+        raise ValueError("Physical telemetry must be a dictionary.")
+
+    if not telemetry:
+        raise ValueError("Physical telemetry must not be empty.")
+
+    # Exclude internal Python metadata.
+    payload = {
+        key: value
+        for key, value in telemetry.items()
+        if not key.startswith("_")
+    }
+
+    if not payload:
+        raise ValueError("No sensor readings to report.")
+
+    return call(
+        "POST",
+        "/drone/physical-telemetry",
+        payload,
+    )
+
+
+def get_physical_telemetry():
+    return call("GET", "/drone/physical-telemetry")
 
 
 def report_position(x, y, z=0.0):
-    """
-    Report the Python-controlled drone position to Java.
-
-    Coordinates are farm-map coordinates.
-    Altitude is expressed in centimeters.
-    """
-
-    coordinates = (x, y, z)
-
-    try:
-        coordinates = tuple(float(value) for value in coordinates)
-    except (TypeError, ValueError):
-        raise ValueError("Drone position must contain numeric coordinates.")
-
-    if not all(math.isfinite(value) for value in coordinates):
-        raise ValueError("Drone position must contain finite coordinates.")
-
-    x, y, z = coordinates
-
     return call(
         "PUT",
         "/drone/position",
@@ -116,15 +106,35 @@ def report_position(x, y, z=0.0):
 
 
 def report_status(status):
-    """Report the current Python flight status to Java."""
-
-    if not isinstance(status, str) or not status.strip():
-        raise ValueError("Flight status must be a non-empty string.")
-
     return call(
         "POST",
         "/drone/status",
         {
-            "status": status.strip(),
+            "status": status,
         },
     )
+
+
+def reset_inspections():
+    return call("POST", "/drone/inspections/reset")
+
+
+def report_inspection(report):
+    if not isinstance(report, dict):
+        raise ValueError("Inspection report must be a dictionary.")
+
+    if not isinstance(report.get("buildingName"), str):
+        raise ValueError("Inspection report needs a buildingName.")
+
+    if not isinstance(report.get("contents"), list):
+        raise ValueError("Inspection report needs a contents list.")
+
+    return call(
+        "POST",
+        "/drone/inspection",
+        report,
+    )
+
+
+def get_inspections():
+    return call("GET", "/drone/inspections")

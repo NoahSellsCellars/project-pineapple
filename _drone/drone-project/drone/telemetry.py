@@ -9,6 +9,7 @@ import time
 
 class DroneTelemetry:
     LOCAL_PORT = 8890
+    TELLO_IP = "192.168.10.1"
 
     def __init__(self, timeout=1):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -23,18 +24,33 @@ class DroneTelemetry:
         try:
             packet, address = self.sock.recvfrom(2048)
 
-            raw = packet.decode("utf-8", errors="replace").strip()
+            # Reject packets not sent by the Tello.
+            if address[0] != self.TELLO_IP:
+                print(
+                    "Ignoring telemetry from unexpected IP:",
+                    address[0]
+                )
+                return None
+
+            raw = packet.decode(
+                "utf-8",
+                errors="replace"
+            ).strip()
+
             data = self.parse_telemetry(raw)
 
+            # Reject empty or malformed telemetry.
             if not data:
                 return None
 
             data["_received_at"] = time.monotonic()
             data["_source"] = address[0]
+
             return data
 
         except socket.timeout:
             return None
+
         except OSError as error:
             if not self.closed:
                 print("Telemetry socket error:", error)

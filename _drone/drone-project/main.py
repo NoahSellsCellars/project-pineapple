@@ -26,6 +26,9 @@ from drone.connection import DroneConnection
 from drone.commands import DroneCommands
 from drone.telemetry import DroneTelemetry
 from drone.inspection import (
+    get_inspection_buildings,
+    inspect_building,
+    print_building_report,
     inspection_category_at,
     print_category_report,
 )
@@ -65,6 +68,8 @@ class AgriFlightRuntime:
             "x": DEFAULT_HOME_X,
             "y": DEFAULT_HOME_Y,
         }
+
+        self.active_scan_farm = None
 
         self.controller = FlightController(
             connection=self.connection,
@@ -184,7 +189,22 @@ class AgriFlightRuntime:
         )
 
         if action == "scan":
+            # Clear reports from the previous scan.
+            reset_result = api_client.reset_inspections()
+
+            if reset_result is None:
+                raise RuntimeError(
+                    "Could not reset inspection reports in Java."
+                )
+
             route = build_scan_route(farm, home_x, home_y)
+
+            self.active_scan_farm = farm
+
+            try:
+                return self.execute_route(farm, route, action)
+            finally:
+                self.active_scan_farm = None
 
         elif action == "visit":
             target_id = command["target_id"]
@@ -201,10 +221,10 @@ class AgriFlightRuntime:
                 home_y,
             )
 
+            return self.execute_route(farm, route, action)
+
         else:
             raise ValueError(f"Unsupported operation: {action}")
-
-        return self.execute_route(farm, route, action)
 
     def execute_idle_landing(self):
         """Handle a landing command when no route is active."""
@@ -383,12 +403,62 @@ class AgriFlightRuntime:
         print(f"\nDASHBOARD: {status}")
 
     def report_waypoint(self, waypoint):
-        """Report arrival at an inspection destination."""
+        """Report arrival and inspect a building when reached."""
 
         if "status" in waypoint:
             self.report_status(waypoint["status"])
             return
 
+        # A building waypoint means the drone has arrived
+        # and should immediately inspect that building.
+        if waypoint.get("role") == "building":
+            farm = self.active_scan_farm
+
+            if farm is None:
+                print("Warning: No active scan farm available.")
+                return
+
+            building_id = waypoint.get("buildingId")
+            building = find_item_by_id(farm, building_id)
+
+            if building is None:
+                print(
+                    f"Warning: Could not find building "
+                    f"{building_id!r}."
+                )
+                return
+
+            building_name = building.get("name", "Unknown Building")
+
+            self.report_status(f"Inspecting {building_name}")
+
+            # Recursively inspect every descendant:
+            # containers, items, and nested containers.
+            report = inspect_building(building)
+
+            print_building_report(report)
+
+            # Immediately send this building's report to Java.
+            result = api_client.report_inspection(report)
+
+            if result is None:
+                print(
+                    f"WARNING: Could not send inspection for "
+                    f"{building_name} to Java."
+                )
+            else:
+                print(
+                    f"Inspection successfully sent to Java: "
+                    f"{building_name}"
+                )
+
+            return
+
+        # Nothing needs to be inspected when the drone reaches home.
+        if waypoint.get("role") == "home":
+            return
+
+        # Preserve the existing behavior for ordinary visit waypoints.
         local_x = float(waypoint["x"])
         local_y = float(waypoint["y"])
 
@@ -399,8 +469,6 @@ class AgriFlightRuntime:
             self.home["y"],
         )
 
-        # The current inspection helper identifies matching container
-        # names. The Java scan route targets these same named containers.
         farm = api_client.get_farm()
 
         if farm is None:
@@ -540,25 +608,44 @@ def collect_scan_targets(node, targets):
 
 
 def build_scan_route(farm, home_x, home_y):
-    """Build home -> inspection targets -> home."""
+    """
+    Build a route that visits every top-level building
+    except Command Center, then returns home.
+    """
 
-    targets = []
-    collect_scan_targets(farm, targets)
+    buildings = get_inspection_buildings(farm)
 
-    if not targets:
+    if not buildings:
         raise ValueError(
-            "No livestock or crop inspection areas were found."
+            "No buildings available for inspection."
         )
 
-    route = list(targets)
+    route = []
 
+    for building in buildings:
+        center = item_center(building)
+
+        route.append({
+            "x": center["x"],
+            "y": center["y"],
+            "name": building.get("name", "Unknown Building"),
+            "buildingId": building.get("id"),
+            "buildingName": building.get("name", "Unknown Building"),
+            "role": "building",
+        })
+
+    # Always finish at home.
     route.append({
         "x": home_x,
         "y": home_y,
         "name": "Home",
+        "role": "home",
     })
 
-    print(f"\nFound {len(targets)} inspection destinations.")
+    print(f"\nFound {len(buildings)} buildings to inspect:")
+
+    for building in buildings:
+        print(f"  - {building.get('name')} (ID: {building.get('id')})")
 
     return route
 
@@ -659,11 +746,25 @@ def convert_route_to_local(route, home_x, home_y):
             home_y,
         )
 
-        local_route.append({
+        local_waypoint = {
             "x": local_x,
             "y": local_y,
             "z": 0.0,
-        })
+        }
+
+        # Preserve inspection metadata through coordinate conversion.
+        for key in (
+            "role",
+            "buildingId",
+            "buildingName",
+            "name",
+            "id",
+            "type",
+        ):
+            if key in point:
+                local_waypoint[key] = point[key]
+
+        local_route.append(local_waypoint)
 
     # Ensure the route ends at local home.
     if local_route:

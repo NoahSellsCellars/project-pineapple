@@ -1,4 +1,3 @@
-
 """
 Responsible for:
     - Creating the UDP socket
@@ -10,6 +9,8 @@ Responsible for:
 """
 
 import socket
+import threading
+import time
 
 
 class DroneConnection:
@@ -19,18 +20,31 @@ class DroneConnection:
     LOCAL_PORT = 8889
 
     def __init__(self, timeout=5):
+
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or timeout <= 0
+        ):
+            raise ValueError("timeout must be a positive number.")
+
+        self.timeout = float(timeout)
+
         self.sock = socket.socket(
             socket.AF_INET,
             socket.SOCK_DGRAM
         )
 
         self.sock.bind(("", self.LOCAL_PORT))
-        self.sock.settimeout(timeout)
+        self.sock.settimeout(self.timeout)
 
         self.address = (self.TELLO_IP, self.TELLO_PORT)
 
         self.connected = False
         self.closed = False
+
+        # Prevent overlapping command/response exchanges.
+        self.command_lock = threading.Lock()
 
     def connect(self):
         """Initialize Tello SDK mode exactly once."""
@@ -57,55 +71,99 @@ class DroneConnection:
         print("Failed to initialize drone SDK.")
         return False
 
-    def send_command(self, command):
-        """Send a UDP command and receive its response."""
-
-        if self.closed:
-            print("Cannot send command: socket is closed.")
-            return None
+    def _discard_pending_responses(self):
+        """Discard responses already waiting before a new command."""
 
         try:
-            self.sock.sendto(
-                command.encode("utf-8"),
-                self.address
-            )
+            self.sock.setblocking(False)
 
-            response, address = self.sock.recvfrom(1024)
+            while True:
+                try:
+                    self.sock.recvfrom(1024)
+                except BlockingIOError:
+                    break
 
-            print("Received packet from:", address)
-            print("Raw packet bytes:", response)
-            print("Packet hex:", response.hex())
+        finally:
+            if not self.closed:
+                self.sock.settimeout(self.timeout)
 
-            if address[0] != self.TELLO_IP:
-                print("Ignoring response from unexpected IP.")
+    def send_command(self, command):
+        """Send one command and wait for its Tello response."""
+
+        with self.command_lock:
+
+            if self.closed:
+                print("Cannot send command: socket is closed.")
                 return None
 
-            if address[1] != self.TELLO_PORT:
-                print("Ignoring response from unexpected port.")
+            try:
+                # Remove packets left over from earlier exchanges.
+                self._discard_pending_responses()
+
+                self.sock.sendto(
+                    command.encode("utf-8"),
+                    self.address
+                )
+
+                deadline = time.monotonic() + self.timeout
+
+                while True:
+
+                    remaining = deadline - time.monotonic()
+
+                    if remaining <= 0:
+                        print(
+                            f"Timeout waiting for command response: {command}"
+                        )
+                        return None
+
+                    self.sock.settimeout(remaining)
+
+                    response, address = self.sock.recvfrom(1024)
+
+                    # Ignore unexpected senders without ending the wait.
+                    if address != self.address:
+                        print(
+                            "Ignoring response from unexpected address:",
+                            address
+                        )
+                        continue
+
+                    decoded = response.decode(
+                        "utf-8",
+                        errors="replace"
+                    ).strip()
+
+                    print("Decoded response:", repr(decoded))
+
+                    return decoded
+
+            except socket.timeout:
+                print(
+                    f"Timeout waiting for command response: {command}"
+                )
                 return None
 
-            decoded = response.decode(
-                "utf-8",
-                 errors="replace"
-            ).strip()
+            except OSError as error:
+                if not self.closed:
+                    print("Socket error:", error)
+                return None
 
-            print("Decoded response:", repr(decoded))
-
-            return decoded
-
-        except socket.timeout:
-            print(f"Timeout waiting for command response: {command}")
-            return None
-
-        except OSError as error:
-            print(f"Socket error: {error}")
-            return None
+            finally:
+                if not self.closed:
+                    try:
+                        self.sock.settimeout(self.timeout)
+                    except OSError:
+                        pass
 
     def close(self):
-        """Close the UDP socket safely."""
+        """Close the socket safely."""
 
-        if not self.closed:
-            self.sock.close()
-            self.connected = False
-            self.closed = True
-            print("UDP connection closed.")
+        with self.command_lock:
+
+            if not self.closed:
+                self.closed = True
+                self.connected = False
+                self.sock.close()
+
+                print("UDP connection closed.")

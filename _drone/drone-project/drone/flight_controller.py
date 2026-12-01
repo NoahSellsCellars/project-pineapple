@@ -55,7 +55,8 @@ class FlightController:
         position_callback=None,
         simulation_speed=100.0,
         update_interval=0.1,
-        waypoint_callback=None
+        waypoint_callback=None,
+        building_hover_seconds=2.5
     ):
         self.connection = connection
         self.commands = commands
@@ -66,6 +67,18 @@ class FlightController:
         self.simulation_speed = float(simulation_speed)
         self.update_interval = float(update_interval)
         self.waypoint_callback = waypoint_callback
+
+        if (
+            isinstance(building_hover_seconds, bool)
+            or not isinstance(building_hover_seconds, (int, float))
+            or not math.isfinite(building_hover_seconds)
+            or building_hover_seconds < 0
+        ):
+            raise ValueError(
+                "building_hover_seconds must be a finite, nonnegative number."
+            )
+
+        self.building_hover_seconds = float(building_hover_seconds)
 
         if not math.isfinite(self.simulation_speed) or self.simulation_speed <= 0:
             raise ValueError("simulation_speed must be positive.")
@@ -174,15 +187,28 @@ class FlightController:
             if not isinstance(data, dict):
                 continue
 
+            # Require telemetry from the actual Tello.
+            source = data.get("_source")
+            if source != "192.168.10.1":
+                continue
+
             received_at = data.get("_received_at")
 
-            if received_at is None:
-                raise RuntimeError(
-                    "Telemetry has no receive timestamp. "
-                    "Use the updated telemetry.py."
-                )
+            if (
+                isinstance(received_at, bool)
+                or not isinstance(received_at, (int, float))
+                or not math.isfinite(received_at)
+            ):
+                raise RuntimeError("Telemetry timestamp is missing or invalid.")
 
-            if time.monotonic() - received_at > 2.0:
+            age = time.monotonic() - received_at
+
+            # Reject timestamps from the future.
+            if age < 0:
+                raise RuntimeError("Telemetry timestamp is in the future.")
+
+            # Ignore old packets and keep waiting for fresh telemetry.
+            if age > 2.0:
                 continue
 
             return data
@@ -199,8 +225,23 @@ class FlightController:
         altitude = data.get("h")
         yaw = data.get("yaw")
 
-        if battery is None or not 0 <= battery <= 100:
-            raise RuntimeError("Battery telemetry is missing or invalid.")
+        # Require actual numeric values, not strings or booleans.
+        for name, value in (
+            ("Battery", battery),
+            ("Altitude", altitude),
+            ("Heading", yaw),
+        ):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+            ):
+                raise RuntimeError(
+                    f"{name} telemetry is missing or invalid."
+                )
+
+        if not 0 <= battery <= 100:
+            raise RuntimeError("Battery telemetry is outside 0–100%.")
 
         if battery < self.minimum_battery:
             raise RuntimeError(
@@ -208,20 +249,22 @@ class FlightController:
                 f"(minimum {self.minimum_battery}%)."
             )
 
-        if altitude is None or altitude < 0:
-            raise RuntimeError("Altitude telemetry is missing or invalid.")
+        if altitude < 0:
+            raise RuntimeError("Altitude telemetry is negative.")
 
         if altitude > self.maximum_altitude_cm:
             raise RuntimeError(
                 f"Altitude limit exceeded: {altitude} cm."
             )
 
-        if yaw is None or not math.isfinite(float(yaw)):
-            raise RuntimeError("Heading telemetry is missing or invalid.")
+        # Tello reports yaw in the range -180 to 180 degrees.
+        if not -180 <= yaw <= 180:
+            raise RuntimeError("Heading telemetry is outside its valid range.")
 
         self.estimated_yaw = float(yaw) % 360
-        return data
 
+        return data
+    
     @staticmethod
     def _normalize_angle(angle):
         return (angle + 180) % 360 - 180
@@ -671,6 +714,26 @@ class FlightController:
             f"Estimated position: "
             f"x={self.x:.2f}, y={self.y:.2f}, z={self.z:.2f}"
         )
+
+    def _hover_at_building(self):
+        """Hold position at a building, while remaining interruptible."""
+
+        deadline = time.monotonic() + self.building_hover_seconds
+
+        while True:
+            self._check_landing_request()
+
+            remaining = deadline - time.monotonic()
+
+            if remaining <= 0:
+                return
+
+            interrupted = self._landing_requested.wait(
+                min(remaining, self.update_interval)
+            )
+
+            if interrupted:
+                self._check_landing_request()
     
 
     def execute_route(self, route):
@@ -713,6 +776,12 @@ class FlightController:
                         self._log(
                             f"Inspection report failed: {error}"
                         )
+                if waypoint.get("role") == "building":
+                    self._log(
+                        f"Hovering at building for "
+                        f"{self.building_hover_seconds:.1f} seconds."
+                    )
+                    self._hover_at_building()
 
             self._log("Simulated route completed.")
 

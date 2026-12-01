@@ -2,9 +2,15 @@
 """
 AgriFlight farm inspection report.
 
-Reads the farm hierarchy returned by the Java API and
-organizes individual farm assets into inspection categories.
+Reads the farm hierarchy returned by the Java API.
+
+Supports:
+- Building-by-building inspection.
+- Recursive inspection of nested containers and items.
+- Immediate per-building reporting.
+- Existing livestock, crop, and asset classification.
 """
+
 
 def _walk_farm(node, ancestors=None):
     if ancestors is None:
@@ -20,6 +26,7 @@ def _walk_farm(node, ancestors=None):
         yield {
             "id": node.get("id"),
             "name": name,
+            "type": node.get("type"),
             "x": node.get("x"),
             "y": node.get("y"),
             "length": node.get("length"),
@@ -30,6 +37,100 @@ def _walk_farm(node, ancestors=None):
 
     for child in node.get("children", []):
         yield from _walk_farm(child, current_ancestors)
+
+
+def get_inspection_buildings(farm):
+    """
+    Return top-level farm buildings, excluding Command Center.
+
+    The Farm's immediate container children are treated as buildings.
+    Nested containers are considered contents of their parent building.
+    """
+
+    if not isinstance(farm, dict):
+        raise ValueError("Invalid farm data received from Java.")
+
+    buildings = []
+
+    for child in farm.get("children", []):
+        if not isinstance(child, dict):
+            continue
+
+        if child.get("type") != "container":
+            continue
+
+        name = str(child.get("name", "")).strip()
+
+        if name.lower() == "command center":
+            continue
+
+        buildings.append(child)
+
+    return buildings
+
+
+def _walk_building_contents(node, ancestors=None):
+    """
+    Recursively return every descendant inside a building.
+
+    Includes both containers and individual items.
+    Does not include the building itself.
+    """
+
+    if ancestors is None:
+        ancestors = []
+
+    if not isinstance(node, dict):
+        return
+
+    for child in node.get("children", []):
+        if not isinstance(child, dict):
+            continue
+
+        name = str(child.get("name", ""))
+
+        content = {
+            "id": child.get("id"),
+            "name": name,
+            "type": child.get("type"),
+            "x": child.get("x"),
+            "y": child.get("y"),
+            "length": child.get("length"),
+            "width": child.get("width"),
+            "height": child.get("height"),
+            "price": child.get("price"),
+            "totalPrice": child.get("totalPrice"),
+            "ancestors": ancestors + [str(node.get("name", ""))],
+        }
+
+        yield content
+
+        yield from _walk_building_contents(
+            child,
+            ancestors + [str(node.get("name", ""))]
+        )
+
+
+def inspect_building(building):
+    """
+    Inspect one building and return all its contents.
+    """
+
+    if not isinstance(building, dict):
+        raise ValueError("Invalid building data.")
+
+    if building.get("type") != "container":
+        raise ValueError("Inspection target must be a container.")
+
+    contents = list(_walk_building_contents(building))
+
+    return {
+        "buildingId": building.get("id"),
+        "buildingName": str(building.get("name", "")),
+        "status": "inspected",
+        "contents": contents,
+        "contentCount": len(contents),
+    }
 
 
 def inspect_farm(farm):
@@ -64,6 +165,41 @@ def inspect_farm(farm):
         "crops": crops,
         "other_assets": other_assets,
     }
+
+
+def print_building_report(report):
+    """
+    Print the inspection results for one building.
+    """
+
+    print("\n" + "=" * 56)
+    print(f"       BUILDING INSPECTION: {report['buildingName']}")
+    print("=" * 56)
+
+    contents = report["contents"]
+
+    if not contents:
+        print("No contents found in this building.")
+    else:
+        for item in contents:
+            print(
+                f"\nID: {item['id']} | "
+                f"Name: {item['name']} | "
+                f"Type: {item['type']}"
+            )
+
+            if item["x"] is not None and item["y"] is not None:
+                print(f"Location: x={item['x']}, y={item['y']}")
+
+            print(
+                f"Dimensions: "
+                f"{item['length']} x {item['width']}"
+            )
+
+    print("\n" + "-" * 56)
+    print(f"Total contents found: {report['contentCount']}")
+    print("Building inspection complete.")
+    print("=" * 56)
 
 
 def print_inspection_report(farm):
@@ -109,14 +245,19 @@ def print_inspection_report(farm):
 
     return results
 
+
 def inspection_category_at(farm, x, y, tolerance=1.0):
     """Identify whether a waypoint is an inspection destination."""
 
-    def walk(node):
+    def walk(node, ancestors=None):
         if not isinstance(node, dict):
-            return
+            return None
+
+        if ancestors is None:
+            ancestors = []
 
         name = str(node.get("name", "")).lower()
+        parents = " ".join(ancestors).lower()
 
         try:
             center_x = float(node["x"]) + float(node["length"]) / 2
@@ -126,17 +267,21 @@ def inspection_category_at(farm, x, y, tolerance=1.0):
                 abs(center_x - x) <= tolerance
                 and abs(center_y - y) <= tolerance
             ):
-                if "livestock" in name:
+                if "livestock" in name or "livestock" in parents:
                     return "livestock"
 
-                if "crop" in name or "soy" in name:
+                if (
+                    "crop" in name
+                    or "soy" in name
+                    or "crop" in parents
+                ):
                     return "crops"
 
         except (KeyError, TypeError, ValueError):
             pass
 
         for child in node.get("children", []):
-            result = walk(child)
+            result = walk(child, ancestors + [name])
             if result:
                 return result
 

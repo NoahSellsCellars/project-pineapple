@@ -41,6 +41,13 @@ import javafx.stage.Screen;
 import javafx.stage.Stage;
 import javafx.stage.Window;
 
+import java.util.HashMap;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import javafx.animation.KeyFrame;
+import javafx.animation.Timeline;
+
 public final class FarmDashboard {
 
     private static final FarmDashboard INSTANCE = new FarmDashboard();
@@ -59,6 +66,23 @@ public final class FarmDashboard {
 
     private Stage window;
     private FarmApiServer api;
+
+    private static final String INSPECTIONS_URL =
+            "http://127.0.0.1:8080/api/drone/inspections";
+
+    private static final String PHYSICAL_TELEMETRY_URL =
+            "http://127.0.0.1:8080/api/drone/physical-telemetry";
+
+    private Timeline physicalTelemetryRefresh;
+
+    private final AtomicBoolean physicalTelemetryRequestInFlight =
+            new AtomicBoolean(false);
+
+    private Timeline inspectionRefresh;
+
+    private final AtomicBoolean inspectionRequestInFlight =
+            new AtomicBoolean(false);
+
 
     private FarmDashboard() {}
 
@@ -274,6 +298,92 @@ public final class FarmDashboard {
         root.setCenter(new ScrollPane(map));
         root.setBottom(controls);
 
+        // Physical Tello Telemetry panel
+        Label physicalTitle = new Label("Physical Drone Telemetry");
+        physicalTitle.setStyle("-fx-font-size: 15px; -fx-font-weight: bold;");
+
+        Label physicalStatus = new Label("Status: Waiting for telemetry...");
+        Label physicalReadings = new Label(
+                "Battery: --\n"
+                        + "Height: --\n"
+                        + "Yaw: --\n"
+                        + "Pitch: --\n"
+                        + "Roll: --\n"
+                        + "Temperature: --"
+        );
+
+        VBox physicalPanel = new VBox(
+                8,
+                physicalTitle,
+                physicalStatus,
+                physicalReadings
+        );
+
+        physicalPanel.setPadding(new Insets(12));
+        physicalPanel.setStyle(
+                "-fx-border-color: lightgray;"
+                        + "-fx-border-radius: 5;"
+        );
+
+        // Inspection Results panel
+        TreeItem<String> inspectionRoot =
+                new TreeItem<>("Inspection Results");
+
+        inspectionRoot.setExpanded(true);
+
+        TreeView<String> inspectionTree =
+                new TreeView<>(inspectionRoot);
+
+        inspectionTree.setShowRoot(false);
+        inspectionTree.setPrefWidth(290);
+        inspectionTree.setMinWidth(240);
+
+        Label inspectionTitle = new Label("Building Inspections");
+
+        VBox inspectionPanel = new VBox(
+                10,
+                inspectionTitle,
+                inspectionTree
+        );
+
+        inspectionPanel.setPadding(new Insets(12));
+        inspectionPanel.setPrefWidth(310);
+
+        root.setRight(new VBox(
+                12,
+                physicalPanel,
+                inspectionPanel
+        ));
+
+        // Refresh inspection results every second.
+        inspectionRefresh = new Timeline(
+                new KeyFrame(
+                        javafx.util.Duration.seconds(1),
+                        event -> refreshInspectionResults(inspectionTree)
+                )
+        );
+
+        inspectionRefresh.setCycleCount(Timeline.INDEFINITE);
+
+        // Load existing results immediately.
+        refreshInspectionResults(inspectionTree);
+
+        inspectionRefresh.play();
+
+        physicalTelemetryRefresh = new Timeline(
+                new KeyFrame(
+                        javafx.util.Duration.seconds(1),
+                        event -> refreshPhysicalTelemetry(
+                                physicalStatus,
+                                physicalReadings
+                        )
+                )
+        );
+
+        physicalTelemetryRefresh.setCycleCount(Timeline.INDEFINITE);
+        refreshPhysicalTelemetry(physicalStatus, physicalReadings);
+        physicalTelemetryRefresh.play();
+
         hierarchy.getSelectionModel().select(0);
 
         Rectangle2D screen = Screen.getPrimary().getVisualBounds();
@@ -285,6 +395,15 @@ public final class FarmDashboard {
         ));
 
         stage.setOnHidden(event -> {
+
+            if (inspectionRefresh != null) {
+                inspectionRefresh.stop();
+            }
+
+            if (physicalTelemetryRefresh != null) {
+                physicalTelemetryRefresh.stop();
+            }
+
             if (api != null) {
                 api.stop();
                 api = null;
@@ -292,6 +411,226 @@ public final class FarmDashboard {
         });
 
         return stage;
+    }
+
+    private void refreshPhysicalTelemetry(
+            Label status,
+            Label readings
+    ) {
+        if (!physicalTelemetryRequestInFlight.compareAndSet(false, true)) {
+            return;
+        }
+
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create(PHYSICAL_TELEMETRY_URL))
+                .timeout(Duration.ofSeconds(3))
+                .GET()
+                .build();
+
+        HTTP_CLIENT.sendAsync(
+                request,
+                HttpResponse.BodyHandlers.ofString()
+        ).whenComplete((response, error) -> {
+            physicalTelemetryRequestInFlight.set(false);
+
+            Platform.runLater(() -> {
+                if (error != null
+                        || response == null
+                        || response.statusCode() != 200) {
+                    status.setText("Status: Disconnected");
+                    return;
+                }
+
+                try {
+                    Object parsed = Json.parse(response.body());
+
+                    if (!(parsed instanceof Map<?, ?> data)
+                            || !Boolean.TRUE.equals(data.get("connected"))) {
+                        status.setText("Status: No physical telemetry");
+                        return;
+                    }
+
+                    status.setText("Status: CONNECTED");
+
+                    readings.setText(
+                            "Battery: " + telemetryValue(data, "bat") + "%\n"
+                                    + "Height: " + telemetryValue(data, "h") + " cm\n"
+                                    + "Yaw: " + telemetryValue(data, "yaw") + "°\n"
+                                    + "Pitch: " + telemetryValue(data, "pitch") + "°\n"
+                                    + "Roll: " + telemetryValue(data, "roll") + "°\n"
+                                    + "Temperature: " + telemetryValue(data, "temph") + "°C"
+                    );
+
+                } catch (Exception exception) {
+                    status.setText("Status: Telemetry parsing error");
+                    System.err.println(exception.getMessage());
+                }
+            });
+        });
+    }
+
+    private static String telemetryValue(Map<?, ?> data, String key) {
+        Object value = data.get(key);
+        return value == null ? "--" : String.valueOf(value);
+    }
+
+    private void refreshInspectionResults(TreeView<String> tree) {
+
+        if (!inspectionRequestInFlight.compareAndSet(false, true)) {
+            return;
+        }
+
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create(INSPECTIONS_URL))
+                .timeout(Duration.ofSeconds(3))
+                .GET()
+                .build();
+
+        HTTP_CLIENT.sendAsync(request, HttpResponse.BodyHandlers.ofString())
+                .whenComplete((response, error) -> {
+
+                    inspectionRequestInFlight.set(false);
+
+                    if (error != null || response.statusCode() != 200) {
+                        return;
+                    }
+
+                    try {
+                        Object parsed = Json.parse(response.body());
+
+                        if (!(parsed instanceof Map<?, ?> payload)) {
+                            return;
+                        }
+
+                        Object value = payload.get("inspections");
+
+                        if (!(value instanceof List<?> reports)) {
+                            return;
+                        }
+
+                        TreeItem<String> newRoot =
+                                new TreeItem<>("Inspection Results");
+
+                        for (Object reportObject : reports) {
+                            if (reportObject instanceof Map<?, ?> report) {
+                                newRoot.getChildren().add(
+                                        buildInspectionTreeItem(report)
+                                );
+                            }
+                        }
+
+                        if (reports.isEmpty()) {
+                            newRoot.getChildren().add(
+                                    new TreeItem<>("No inspections yet")
+                            );
+                        }
+
+                        newRoot.setExpanded(true);
+
+                        Platform.runLater(() -> {
+                            tree.setRoot(newRoot);
+                            newRoot.setExpanded(true);
+                        });
+
+                    } catch (Exception exception) {
+                        System.err.println(
+                                "Inspection refresh failed: "
+                                        + exception.getMessage()
+                        );
+                    }
+                });
+    }
+
+    private TreeItem<String> buildInspectionTreeItem(Map<?, ?> report) {
+
+        Object buildingValue = report.get("buildingName");
+
+        String buildingName = buildingValue == null
+                ? "Unknown Building"
+                : String.valueOf(buildingValue);
+
+        Object countValue = report.get("contentCount");
+
+        int contentCount = countValue instanceof Number number
+                ? number.intValue()
+                : 0;
+
+        TreeItem<String> buildingNode = new TreeItem<>(
+                buildingName + " (" + contentCount + " contents)"
+        );
+
+        buildingNode.setExpanded(true);
+
+        Object contentsValue = report.get("contents");
+
+        if (!(contentsValue instanceof List<?> contents)) {
+            return buildingNode;
+        }
+
+        Map<String, TreeItem<String>> containerNodes = new HashMap<>();
+
+        for (Object contentObject : contents) {
+
+            if (!(contentObject instanceof Map<?, ?> content)) {
+                continue;
+            }
+
+            Object nameValue = content.get("name");
+            String name = nameValue == null
+                    ? "Unknown"
+                    : String.valueOf(nameValue);
+
+            Object typeValue = content.get("type");
+            String type = typeValue == null
+                    ? "unknown"
+                    : String.valueOf(typeValue);
+
+            TreeItem<String> parent = buildingNode;
+
+            Object ancestorsValue = content.get("ancestors");
+
+            StringBuilder path = new StringBuilder(buildingName);
+
+            if (ancestorsValue instanceof List<?> ancestors) {
+
+                for (int i = 1; i < ancestors.size(); i++) {
+
+                    String ancestor = String.valueOf(ancestors.get(i));
+
+                    path.append("/").append(ancestor);
+
+                    TreeItem<String> ancestorNode =
+                            containerNodes.get(path.toString());
+
+                    if (ancestorNode != null) {
+                        parent = ancestorNode;
+                    }
+                }
+            }
+
+            String id = String.valueOf(content.get("id"));
+            String dimensions =
+                    content.get("length") + " × " + content.get("width");
+
+            TreeItem<String> contentNode = new TreeItem<>(
+                    name + " [" + type + "]"
+                            + " — ID " + id
+                            + " — " + dimensions
+            );
+
+            parent.getChildren().add(contentNode);
+
+            if ("container".equalsIgnoreCase(type)) {
+
+                String containerPath = path + "/" + name;
+
+                containerNodes.put(containerPath, contentNode);
+
+                contentNode.setExpanded(true);
+            }
+        }
+
+        return buildingNode;
     }
 
     /**

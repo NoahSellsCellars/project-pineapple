@@ -42,6 +42,8 @@ final class FarmApiServer {
     private final Executor uiThread;
     private final Map<FarmItem, Integer> ids = new IdentityHashMap<>();
     private final Map<Integer, FarmItem> elements = new HashMap<>();
+    private final List<Map<String, Object>> inspections = new ArrayList<>();
+    private volatile Map<String, Object> physicalTelemetry = Map.of();
     private int nextId = 1;
     private HttpServer server;
     private ExecutorService executor;
@@ -187,7 +189,7 @@ final class FarmApiServer {
                     allow(method, "GET");
                     return ok(drone());
                 }
-                if (parts.size() == 2) {
+                if (parts.size() >= 2) {
                     switch (parts.get(1)) {
                         case "position" -> {
                             return switch (method) {
@@ -197,6 +199,35 @@ final class FarmApiServer {
                                     yield ok(drone());
                                 }
                                 default -> throw notAllowed("PUT or DELETE");
+                            };
+                        }
+                        case "physical-telemetry" -> {
+                            return switch (method) {
+                                case "GET" -> ok(physicalTelemetry);
+
+                                case "POST" -> {
+                                    Map<String, Object> telemetry =
+                                            new LinkedHashMap<>(object(body));
+
+                                    if (telemetry.isEmpty()) {
+                                        throw new ApiException(
+                                                400,
+                                                "Physical telemetry must not be empty."
+                                        );
+                                    }
+
+                                    telemetry.put("connected", true);
+                                    physicalTelemetry = Map.copyOf(telemetry);
+
+                                    yield ok(physicalTelemetry);
+                                }
+
+                                case "DELETE" -> {
+                                    physicalTelemetry = Map.of();
+                                    yield ok(Map.of("cleared", true));
+                                }
+
+                                default -> throw notAllowed("GET, POST or DELETE");
                             };
                         }
                         case "visit" -> {
@@ -230,6 +261,25 @@ final class FarmApiServer {
 
                             return ok(drone());
                         }
+                        case "inspection" -> {
+                            allow(method, "POST");
+                            return addInspection(body);
+                        }
+
+                        case "inspections" -> {
+                            if (parts.size() == 3 && parts.get(2).equals("reset")) {
+                                allow(method, "POST");
+                                inspections.clear();
+                                return ok(Map.of("cleared", true));
+                            }
+
+                            if (parts.size() == 2) {
+                                allow(method, "GET");
+                                return ok(Map.of("inspections", new ArrayList<>(inspections)));
+                            }
+
+                            throw new ApiException(404, "Unknown drone inspections endpoint.");
+                        }
                         default -> { }
                     }
                 }
@@ -249,8 +299,14 @@ final class FarmApiServer {
                 "POST /api/items/{id}/children",
                 "GET /api/drone",
                 "PUT /api/drone/position",
+                "GET /api/drone/physical-telemetry",
+                "POST /api/drone/physical-telemetry",
+                "DELETE /api/drone/physical-telemetry",
                 "DELETE /api/drone/position",
-                "POST /api/drone/status"
+                "POST /api/drone/status",
+                "POST /api/drone/inspection",
+                "GET /api/drone/inspections",
+                "POST /api/drone/inspections/reset"
         ));
         index.put("flightController", "Python");
         index.put("legacyFlightEndpoints", "Disabled (410 Gone)");
@@ -307,6 +363,36 @@ final class FarmApiServer {
         map.setReportedPosition(new Point2D(x, y), z);
 
         return ok(drone());
+    }
+
+    private Response addInspection(Object body) {
+        Map<String, Object> report = new LinkedHashMap<>(object(body));
+
+        Object buildingName = report.get("buildingName");
+        Object contents = report.get("contents");
+
+        if (!(buildingName instanceof String name) || name.isBlank()) {
+            throw new ApiException(
+                    400,
+                    "buildingName must be a non-empty string."
+            );
+        }
+
+        if (!(contents instanceof List<?> contentList)) {
+            throw new ApiException(
+                    400,
+                    "contents must be a JSON array."
+            );
+        }
+
+        inspections.add(report);
+
+        System.out.println(
+                "Inspection received: " + name
+                        + " (" + contentList.size() + " contents)"
+        );
+
+        return new Response(201, report);
     }
 
     private Response flight(String problem) {
